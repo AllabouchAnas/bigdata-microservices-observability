@@ -1,0 +1,158 @@
+# Kafka (KRaft single broker) + Kafka UI + Topic Init + 5 Microservices
+# Standalone compose for Student 1; can be included or merged into root docker-compose.yml.
+
+services:
+  kafka:
+    image: apache/kafka:3.8.1
+    container_name: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka:29092,EXTERNAL://localhost:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  kafka-init:
+    image: apache/kafka:3.8.1
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      "
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic traces --partitions 3 --replication-factor 1
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic metriques --partitions 1 --replication-factor 1
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic fault_events --partitions 1 --replication-factor 1
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic alertes_obs --partitions 1 --replication-factor 1
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic traces_dlq --partitions 1 --replication-factor 1
+      echo 'All topics created:'
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list
+      "
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "local"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka:29092"
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/gateway/Dockerfile
+    container_name: api-gateway
+    profiles: ["services"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      SERVICE_NAME: "api-gateway"
+      INSTANCE_ID: "gateway-1"
+      SERVICE_VERSION: "1.0.0"
+      PORT: "8000"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      ORDER_SERVICE_URL: "http://order-service:8001"
+      DUPLICATE_RATE: "${DUPLICATE_RATE:-0.0}"
+
+  order-service:
+    build:
+      context: .
+      dockerfile: services/order/Dockerfile
+    container_name: order-service
+    profiles: ["services"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8001:8001"
+    environment:
+      SERVICE_NAME: "order-service"
+      INSTANCE_ID: "order-1"
+      SERVICE_VERSION: "1.0.0"
+      PORT: "8001"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      USER_SERVICE_URL: "http://user-service:8002"
+      PRODUCT_SERVICE_URL: "http://product-service:8003"
+      PAYMENT_SERVICE_URL: "http://payment-service:8004"
+      DUPLICATE_RATE: "${DUPLICATE_RATE:-0.0}"
+
+  user-service:
+    build:
+      context: .
+      dockerfile: services/user/Dockerfile
+    container_name: user-service
+    profiles: ["services"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8002:8002"
+    environment:
+      SERVICE_NAME: "user-service"
+      INSTANCE_ID: "user-1"
+      SERVICE_VERSION: "1.0.0"
+      PORT: "8002"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      DUPLICATE_RATE: "${DUPLICATE_RATE:-0.0}"
+
+  product-service:
+    build:
+      context: .
+      dockerfile: services/product/Dockerfile
+    container_name: product-service
+    profiles: ["services"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8003:8003"
+    environment:
+      SERVICE_NAME: "product-service"
+      INSTANCE_ID: "product-1"
+      SERVICE_VERSION: "1.0.0"
+      PORT: "8003"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      DUPLICATE_RATE: "${DUPLICATE_RATE:-0.0}"
+
+  payment-service:
+    build:
+      context: .
+      dockerfile: services/payment/Dockerfile
+    container_name: payment-service
+    profiles: ["services"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8004:8004"
+    environment:
+      SERVICE_NAME: "payment-service"
+      INSTANCE_ID: "payment-1"
+      SERVICE_VERSION: "1.0.0"
+      PORT: "8004"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      DUPLICATE_RATE: "${DUPLICATE_RATE:-0.0}"
