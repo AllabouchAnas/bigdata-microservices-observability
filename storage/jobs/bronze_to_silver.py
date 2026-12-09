@@ -1,4 +1,5 @@
-﻿import os
+﻿
+import os
 
 from pyspark.sql import SparkSession, functions as F
 from pyspark.sql.types import (
@@ -15,6 +16,10 @@ from pyspark.sql.window import Window
 spark = (
     SparkSession.builder
     .appName("BronzeToSilverHudi")
+    .config(
+        "spark.serializer",
+        "org.apache.spark.serializer.KryoSerializer"
+    )
     .getOrCreate()
 )
 
@@ -64,6 +69,18 @@ metrics_schema = StructType([
     StructField("requests_count", LongType(), True),
     StructField("errors_count", LongType(), True),
     StructField("in_flight", LongType(), True)
+])
+
+fault_events_schema = StructType([
+    StructField("event_id", StringType(), True),
+    StructField("service", StringType(), True),
+    StructField("instance", StringType(), True),
+    StructField("type", StringType(), True),
+    StructField("latency_ms", DoubleType(), True),
+    StructField("error_rate", DoubleType(), True),
+    StructField("duration_s", DoubleType(), True),
+    StructField("start_time", StringType(), True),
+    StructField("end_time", StringType(), True)
 ])
 
 
@@ -273,14 +290,191 @@ write_hudi(
 
 
 # ============================================================
-# 6. Final verification
+# 6. Fault events transformation
+# ============================================================
+
+print("\n========== PROCESSING FAULT EVENTS ==========")
+
+bronze_fault_events = spark.read.parquet(
+    "s3a://bronze/fault_events/"
+)
+
+fault_events = (
+    bronze_fault_events
+    .withColumn("data", F.from_json("raw_value", fault_events_schema))
+    .select(
+        "raw_value", "topic", "partition", "offset",
+        "kafka_timestamp", "ingest_time", "event_date",
+        F.col("data.event_id").alias("event_id"),
+        F.col("data.service").alias("service"),
+        F.col("data.instance").alias("instance"),
+        F.col("data.type").alias("type"),
+        F.col("data.latency_ms").alias("latency_ms"),
+        F.col("data.error_rate").alias("error_rate"),
+        F.col("data.duration_s").alias("duration_s"),
+        F.to_timestamp("data.start_time").alias("start_time"),
+        F.to_timestamp("data.end_time").alias("end_time")
+    )
+)
+
+valid_types = [
+    "outage",
+    "latency",
+    "error",
+    "latency_and_error",
+    "clear"
+]
+
+fault_errors = F.concat_ws(
+    "; ",
+
+    F.when(F.col("event_id").isNull(), "missing event_id"),
+    F.when(F.col("service").isNull(), "missing service"),
+    F.when(F.col("instance").isNull(), "missing instance"),
+
+    F.when(
+        F.col("type").isNull() | ~F.col("type").isin(valid_types),
+        "invalid type"
+    ),
+
+    F.when(
+        F.col("latency_ms").isNull() | (F.col("latency_ms") < 0),
+        "invalid latency_ms"
+    ),
+
+    F.when(
+        F.col("error_rate").isNull()
+        | (F.col("error_rate") < 0)
+        | (F.col("error_rate") > 1),
+        "invalid error_rate"
+    ),
+
+    F.when(
+        F.col("duration_s").isNull() | (F.col("duration_s") < 0),
+        "invalid duration_s"
+    ),
+
+    F.when(F.col("start_time").isNull(), "invalid start_time"),
+    F.when(F.col("end_time").isNull(), "invalid end_time"),
+
+    F.when(
+        F.col("end_time") < F.col("start_time"),
+        "end_time before start_time"
+    ),
+
+    # Match classify_fault_type() in obs_lib/chaos.py
+
+    F.when(
+        (F.col("type") == "clear")
+        & (F.col("duration_s") > 0)
+        & (
+            (F.col("latency_ms") > 0)
+            | (F.col("error_rate") > 0)
+        ),
+        "clear does not match producer classification"
+    ),
+
+    F.when(
+        (F.col("type") == "outage")
+        & (
+            (F.col("duration_s") <= 0)
+            | (F.col("error_rate") < 1)
+        ),
+        "outage requires duration_s > 0 and error_rate >= 1"
+    ),
+
+    F.when(
+        (F.col("type") == "latency")
+        & (
+            (F.col("duration_s") <= 0)
+            | (F.col("latency_ms") <= 0)
+            | (F.col("error_rate") != 0)
+        ),
+        "latency requires duration_s > 0, latency_ms > 0 and error_rate == 0"
+    ),
+
+    F.when(
+        (F.col("type") == "error")
+        & (
+            (F.col("duration_s") <= 0)
+            | (F.col("error_rate") <= 0)
+            | (F.col("error_rate") >= 1)
+            | (F.col("latency_ms") > 0)
+        ),
+        "error requires duration_s > 0, latency_ms == 0 and 0 < error_rate < 1"
+    ),
+
+    F.when(
+        (F.col("type") == "latency_and_error")
+        & (
+            (F.col("duration_s") <= 0)
+            | (F.col("latency_ms") <= 0)
+            | (F.col("error_rate") <= 0)
+            | (F.col("error_rate") >= 1)
+        ),
+        "latency_and_error requires duration_s > 0, latency_ms > 0 and 0 < error_rate < 1"
+    ),
+
+    F.when(F.col("event_date").isNull(), "missing event_date")
+)
+
+fault_events = fault_events.withColumn(
+    "reject_reason",
+    fault_errors
+)
+
+invalid_fault_events = fault_events.filter(
+    F.col("reject_reason") != ""
+)
+
+valid_fault_events = fault_events.filter(
+    F.col("reject_reason") == ""
+)
+
+if invalid_fault_events.limit(1).count() > 0:
+    (
+        invalid_fault_events.write
+        .mode("append")
+        .parquet("s3a://silver/quarantine/fault_events/")
+    )
+
+fault_window = (
+    Window.partitionBy("event_id")
+    .orderBy(
+        F.col("ingest_time").desc(),
+        F.col("offset").desc()
+    )
+)
+
+clean_fault_events = (
+    valid_fault_events
+    .withColumn("rn", F.row_number().over(fault_window))
+    .filter(F.col("rn") == 1)
+    .drop("rn", "reject_reason", "raw_value")
+)
+
+print("Bronze fault events:", bronze_fault_events.count())
+print("Rejected fault events:", invalid_fault_events.count())
+print("Clean fault events:", clean_fault_events.count())
+
+write_hudi(
+    clean_fault_events,
+    "silver_fault_events",
+    "event_id",
+    "s3a://silver/fault_events/"
+)
+
+
+# ============================================================
+# 7. Final verification
 # ============================================================
 
 print("\n========== SILVER VERIFICATION ==========")
 
 for table_name, path in [
     ("TRACES", "s3a://silver/traces/"),
-    ("METRICS", "s3a://silver/metriques/")
+    ("METRICS", "s3a://silver/metriques/"),
+    ("FAULT EVENTS", "s3a://silver/fault_events/")
 ]:
     result = spark.read.format("hudi").load(path)
     print(f"{table_name} Hudi records: {result.count()}")

@@ -41,7 +41,7 @@ def main():
         spark.readStream
         .format("kafka")
         .option("kafka.bootstrap.servers", "kafka:29092")
-        .option("subscribe", "traces,metriques")
+        .option("subscribe", "traces,metriques,fault_events")
         .option("startingOffsets", "earliest")
         .option("failOnDataLoss", "false")
         .load()
@@ -124,10 +124,44 @@ def main():
         .trigger(processingTime="30 seconds")
         .start()
     )
+        # FAULT EVENTS -> Bronze
+    fault_events = (
+        raw_stream
+        .filter(col("topic") == "fault_events")
+        .withColumn(
+            "event_time",
+            to_timestamp(
+                get_json_object(col("raw_value"), "$.start_time")
+            )
+        )
+        .withColumn(
+            "event_date",
+            coalesce(
+                to_date(col("event_time")),
+                to_date(col("kafka_timestamp"))
+            )
+        )
+        .drop("event_time")
+    )
+
+    fault_events_query = (
+        fault_events.writeStream
+        .format("parquet")
+        .outputMode("append")
+        .option("path", f"{BRONZE_PATH}/fault_events/")
+        .option(
+            "checkpointLocation",
+            f"{CHECKPOINT_PATH}/fault_events/"
+        )
+        .partitionBy("event_date")
+        .trigger(processingTime="30 seconds")
+        .start()
+    )
 
     print("Kafka-to-Bronze streaming started.")
     print("Traces: s3a://bronze/traces/")
     print("Metrics: s3a://bronze/metriques/")
+    print("Fault events: s3a://bronze/fault_events/")
 
     spark.streams.awaitAnyTermination()
 
