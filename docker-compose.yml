@@ -1,0 +1,192 @@
+name: ${COMPOSE_PROJECT_NAME:-bigdata-microservices-observability}
+
+include:
+  - path: docker-compose.kafka.yml
+  - path: docker-compose.storage.yml
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-observability}
+      POSTGRES_USER: ${POSTGRES_USER:-obs_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set POSTGRES_PASSWORD}
+      AIRFLOW_DB: ${AIRFLOW_DB:-airflow}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./ops/postgres-init.sh:/docker-entrypoint-initdb.d/10-create-airflow-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  spark-runner:
+    image: observability-spark:3.5.1
+    build:
+      context: .
+      dockerfile: storage/spark/Dockerfile
+    profiles: ["spark"]
+    entrypoint: ["/bin/bash", "-lc"]
+    command: ["sleep infinity"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      KAFKA_INTERNAL_SERVERS: ${KAFKA_INTERNAL_SERVERS:-kafka:29092}
+      SLO_P95_MS: ${SLO_P95_MS:-500.0}
+      SLO_ERROR_RATE: ${SLO_ERROR_RATE:-0.05}
+      SLO_AVAILABILITY: ${SLO_AVAILABILITY:-0.99}
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+
+  spark-bronze:
+    image: observability-spark:3.5.1
+    profiles: ["spark"]
+    command: ["/opt/spark/bin/spark-submit", "--driver-memory", "1g", "/opt/spark/work-dir/storage/jobs/kafka_to_bronze.py"]
+    mem_limit: 2g
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      KAFKA_INTERNAL_SERVERS: ${KAFKA_INTERNAL_SERVERS:-kafka:29092}
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  spark-alerts:
+    image: observability-spark:3.5.1
+    profiles: ["spark"]
+    command: ["/opt/spark/bin/spark-submit", "--driver-memory", "1g", "/opt/spark/work-dir/analytics/streaming/alerts_stream.py"]
+    mem_limit: 2g
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      KAFKA_INTERNAL_SERVERS: ${KAFKA_INTERNAL_SERVERS:-kafka:29092}
+      SLO_P95_MS: ${SLO_P95_MS:-500.0}
+      SLO_ERROR_RATE: ${SLO_ERROR_RATE:-0.05}
+      SLO_AVAILABILITY: ${SLO_AVAILABILITY:-0.99}
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  alert-sink:
+    build:
+      context: .
+      dockerfile: ops/Dockerfile.alert-sink
+    profiles: ["spark"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_INTERNAL_SERVERS:-kafka:29092}
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-observability}
+      POSTGRES_USER: ${POSTGRES_USER:-obs_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  airflow:
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    profiles: ["airflow"]
+    command: ["bash", "/opt/airflow/entrypoint.sh"]
+    ports:
+      - "8081:8080"
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "2"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-obs_user}:${POSTGRES_PASSWORD}@postgres:5432/${AIRFLOW_DB:-airflow}
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-local-development-secret-change-me}
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-airflow}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}
+      AIRFLOW_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-bigdata-microservices-observability}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-http://minio:9000}
+      KAFKA_INTERNAL_SERVERS: ${KAFKA_INTERNAL_SERVERS:-kafka:29092}
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-observability}
+      POSTGRES_USER: ${POSTGRES_USER:-obs_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_JDBC_URL: ${POSTGRES_JDBC_URL:-jdbc:postgresql://postgres:5432/observability}
+      SLO_P95_MS: ${SLO_P95_MS:-500.0}
+      SLO_ERROR_RATE: ${SLO_ERROR_RATE:-0.05}
+      SLO_AVAILABILITY: ${SLO_AVAILABILITY:-0.99}
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    profiles: ["grafana"]
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      POSTGRES_USER: ${POSTGRES_USER:-obs_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-observability}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  locust:
+    build:
+      context: ./loadgen
+    profiles: ["loadgen"]
+    command: ["locust", "-f", "/app/locustfile.py", "--web-host", "0.0.0.0", "--host", "http://api-gateway:8000"]
+    ports:
+      - "8089:8089"
+    environment:
+      API_GATEWAY_URL: http://api-gateway:8000
+      USER_SERVICE_URL: http://user-service:8002
+      PRODUCT_SERVICE_URL: http://product-service:8003
+      PAYMENT_SERVICE_URL: http://payment-service:8004
+    depends_on:
+      api-gateway:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  grafana_data:
