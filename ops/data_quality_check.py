@@ -45,11 +45,11 @@ def main() -> int:
     if metrics_count == 0:
         failures.append("Silver metrics table is empty")
 
-    fs = spark.sparkContext._jvm.org.apache.hadoop.fs.FileSystem.get(conf)
+    
     Path = spark.sparkContext._jvm.org.apache.hadoop.fs.Path
     bronze_rows = spark.read.parquet("s3a://bronze/traces/").count()
     quarantine_path = Path("s3a://silver/quarantine/traces/")
-    rejected_rows = spark.read.parquet(str(quarantine_path)).count() if fs.exists(quarantine_path) else 0
+    rejected_rows = spark.read.parquet(str(quarantine_path)).count() if quarantine_path.getFileSystem(conf).exists(quarantine_path) else 0
     denominator = bronze_rows or (trace_count + rejected_rows)
     rejected_ratio = rejected_rows / denominator if denominator else 0.0
     print(f"Silver metrics rows={metrics_count}; Bronze traces={bronze_rows}; rejected traces={rejected_rows}; rejected_ratio={rejected_ratio:.3f}")

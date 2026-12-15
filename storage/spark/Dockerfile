@@ -17,5 +17,7 @@ COPY --chown=spark:spark analytics/ /opt/spark/work-dir/analytics/
 COPY --chown=spark:spark storage/ /opt/spark/work-dir/storage/
 COPY --chown=spark:spark ops/ /opt/spark/work-dir/ops/
 WORKDIR /opt/spark/work-dir
+USER root
+RUN pip install --no-cache-dir numpy
 USER spark
 CMD ["/bin/bash"]
