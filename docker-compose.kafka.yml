@@ -35,15 +35,19 @@ services:
       kafka:
         condition: service_healthy
     entrypoint: ["/bin/sh", "-c"]
-    command: |
-      set -eu
-      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic traces --partitions 3 --replication-factor 1
-      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic metriques --partitions 1 --replication-factor 1
-      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic fault_events --partitions 1 --replication-factor 1
-      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic alertes_obs --partitions 1 --replication-factor 1
-      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic traces_dlq --partitions 1 --replication-factor 1
-      echo 'All topics created:'
-      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list
+    command:
+      - |
+        set -eu
+        until /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic traces --partitions 3 --replication-factor 1; do
+          echo 'Waiting for Kafka broker to be ready for topic creation...'
+          sleep 2
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic metriques --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic fault_events --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic alertes_obs --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic traces_dlq --partitions 1 --replication-factor 1
+        echo 'All topics created:'
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list
 
   kafka-ui:
     image: provectuslabs/kafka-ui:v0.7.2
