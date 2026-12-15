@@ -154,18 +154,29 @@ def main():
     )
 
     # 5. Évaluation Precision / Recall / Detection Delay vs Ground Truth
-    def print_metrics(name, pred_col):
+    evaluation = {"model_version": args.model_version}
+
+    def print_metrics(name, pred_col, prefix):
         tp = scored_df.filter(F.col(pred_col) & F.col("is_actual_fault")).count()
         fp = scored_df.filter(F.col(pred_col) & ~F.col("is_actual_fault")).count()
         fn = scored_df.filter(~F.col(pred_col) & F.col("is_actual_fault")).count()
         precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
         recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+        evaluation.update({
+            f"{prefix}_true_positive": tp,
+            f"{prefix}_false_positive": fp,
+            f"{prefix}_false_negative": fn,
+            f"{prefix}_precision": precision,
+            f"{prefix}_recall": recall,
+            f"{prefix}_f1": f1,
+        })
         print(f"[{name}] TP={tp}, FP={fp}, FN={fn} | Precision={precision:.2f}, Recall={recall:.2f}")
 
     print("\n========== GROUND TRUTH EVALUATION ==========")
     print(f"Seuil distance KMeans = {anomaly_threshold:.4f}")
-    print_metrics("MLlib KMeans", "kmeans_anomaly")
-    print_metrics("Z-Score Baseline (per-service)", "zscore_anomaly")
+    print_metrics("MLlib KMeans", "kmeans_anomaly", "kmeans")
+    print_metrics("Z-Score Baseline (per-service)", "zscore_anomaly", "zscore")
 
     delay_df = (
         scored_df
@@ -175,6 +186,14 @@ def main():
     if delay_df.count() > 0:
         avg_delay = delay_df.select(F.avg("delay_s")).collect()[0][0]
         print(f"Délai moyen de détection KMeans : {avg_delay:.1f} secondes")
+        evaluation["kmeans_detection_delay_seconds"] = float(avg_delay)
+    else:
+        evaluation["kmeans_detection_delay_seconds"] = None
+
+    evaluation_df = spark.createDataFrame([evaluation])
+    evaluation_path = f"s3a://models/anomaly/evaluations/{args.model_version}"
+    evaluation_df.coalesce(1).write.mode("overwrite").json(evaluation_path)
+    print(f"Model evaluation metadata saved to {evaluation_path}")
 
     anomalies_out = (
         scored_df

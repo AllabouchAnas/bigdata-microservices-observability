@@ -13,6 +13,12 @@ GOLD_TABLES = {
     "gold_service_dependencies": "s3a://gold/service_dependencies/",
     "gold_anomalies": "s3a://gold/anomalies/"
 }
+REQUIRED_TABLES = {
+    "gold_latency_sla",
+    "gold_sla_daily",
+    "gold_trace_summaries",
+    "gold_service_dependencies",
+}
 
 
 def parse_args():
@@ -33,6 +39,7 @@ def main():
         "driver": "org.postgresql.Driver"
     }
 
+    failures = []
     for pg_table, s3_path in GOLD_TABLES.items():
         try:
             df = spark.read.format("hudi").load(s3_path)
@@ -41,15 +48,27 @@ def main():
             clean_df = df.select(*business_cols)
 
             print(f"Export de {pg_table} ({clean_df.count()} lignes) vers PostgreSQL...")
+            if clean_df.limit(1).count() == 0 and pg_table in REQUIRED_TABLES:
+                raise RuntimeError(f"Required Gold table {pg_table} is empty")
+            if clean_df.limit(1).count() == 0:
+                print(f"[INFO] Optional Gold table {pg_table} is empty; keeping its existing PostgreSQL table.")
+                continue
             (
                 clean_df.write
                 .jdbc(url=args.pg_url, table=pg_table, mode="overwrite", properties=jdbc_props)
             )
         except Exception as exc:
-            print(f"[WARN] Impossible d'exporter {pg_table} ({s3_path}) : {exc}")
+            message = f"Could not export {pg_table} ({s3_path}): {exc}"
+            if pg_table in REQUIRED_TABLES:
+                failures.append(message)
+                print(f"[ERROR] {message}")
+            else:
+                print(f"[WARN] {message}")
 
-    print("GOLD TO POSTGRES EXPORT FINISHED.")
     spark.stop()
+    if failures:
+        raise RuntimeError("Gold PostgreSQL export failed: " + "; ".join(failures))
+    print("GOLD TO POSTGRES EXPORT FINISHED.")
 
 
 if __name__ == "__main__":

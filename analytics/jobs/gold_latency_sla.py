@@ -11,8 +11,8 @@ from spark_utils import get_spark_session, write_gold_hudi
 def parse_args():
     parser = argparse.ArgumentParser(description="Gold Latency 1-min & Daily SLA Job")
     parser.add_argument("--date", type=str, default=None, help="Filtrer sur une event_date (YYYY-MM-DD)")
-    parser.add_argument("--slo-latency-ms", type=float, default=500.0, help="Seuil SLO latence en ms")
-    parser.add_argument("--slo-availability", type=float, default=0.99, help="Seuil SLO disponibilité (0-1)")
+    parser.add_argument("--slo-latency-ms", type=float, default=float(os.getenv("SLO_P95_MS", "500.0")), help="Seuil SLO latence en ms")
+    parser.add_argument("--slo-availability", type=float, default=float(os.getenv("SLO_AVAILABILITY", "0.99")), help="Seuil SLO disponibilité (0-1)")
     return parser.parse_args()
 
 
